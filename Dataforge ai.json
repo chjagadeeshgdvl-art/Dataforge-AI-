@@ -1,0 +1,221 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "convert",
+        "responseMode": "responseNode",
+        "options": {
+          "binaryPropertyName": "file"
+        }
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "id": "fe77e5cc-88de-4448-b934-346b95531db3",
+      "name": "Webhook",
+      "webhookId": "c21f05cd-bd5f-424f-aabd-ebd27b38d29a"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1. Grab the data from the Webhook\nconst root = items[0].json;\n\n// 2. Find the image code (Base64)\n// We look in 'body' first, because that's where your screenshot shows it is hiding.\nconst base64String = root.body?.base64 || root.base64 || root.query?.base64;\n\n// 3. CRITICAL CHECK: If we can't find the image, STOP here.\nif (!base64String) {\n  throw new Error(\"CRITICAL ERROR: No Base64 image data found! The Webhook received data, but it didn't contain the image code.\");\n}\n\n// 4. Create the Physical File\nconst binaryData = {\n  mimeType: \"image/png\",\n  fileExtension: \"png\",\n  data: base64String \n};\n\n// 5. Pass it to Gemini as 'file0'\nreturn {\n  json: { \n    format: root.body?.format || \"excel\" \n  },\n  binary: { \n    file0: binaryData \n  }\n};"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        208,
+        0
+      ],
+      "id": "c18fe76b-976f-4d61-8649-aed286ada670",
+      "name": "Code in JavaScript"
+    },
+    {
+      "parameters": {
+        "resource": "image",
+        "operation": "analyze",
+        "modelId": {
+          "__rl": true,
+          "value": "models/gemini-2.5-flash",
+          "mode": "list",
+          "cachedResultName": "models/gemini-2.5-flash"
+        },
+        "text": "=Digitize the table in this image into a strict JSON List of Lists (Array of Arrays).\n\nCRITICAL RULES:\n1. EXTRACT EXACT TEXT: Read the specific headers and data visible in the image.\n2. NO TRANSLATION: Do not translate names or mix languages (e.g., do not convert English to Hindi).\n3. LITERAL TRANSCRIPTION: Copy the characters exactly as they appear pixel-by-pixel.\n4. STRUCTURE: Return a pure JSON array. No objects.\n5. ROW 1 = HEADERS: The first list must be the headers.\n\nGeneric Example of required format:\n[\n  [\"Header_A\", \"Header_B\", \"Header_C\"],\n  [\"Row1_Value1\", \"Row1_Value2\", \"Row1_Value3\"]\n]",
+        "inputType": "binary",
+        "binaryPropertyName": "file0",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1,
+      "position": [
+        416,
+        0
+      ],
+      "id": "e053c86a-cb63-4cd7-8958-34d63ba3753e",
+      "name": "Analyze an image",
+      "retryOnFail": true,
+      "maxTries": 5,
+      "credentials": {
+        "googlePalmApi": {
+          "id": "7Lmu4WGeBlSqqLaM",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $('Code in JavaScript').first().json.format }}",
+                    "rightValue": "=excel",
+                    "operator": {
+                      "type": "string",
+                      "operation": "contains"
+                    },
+                    "id": "2664744f-2b38-479b-b1b3-f22d252e58a7"
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.3,
+      "position": [
+        608,
+        0
+      ],
+      "id": "10d9dad8-712e-4a86-82f9-265e2f4edeaa",
+      "name": "Switch"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1. Get the data list from Gemini\nconst root = items[0].json;\nconst rawText = root.content?.parts?.[0]?.text || root.content?.text || root.output || \"\";\n\n// 2. Extract the JSON Array safely\nconst start = rawText.indexOf('[');\nconst end = rawText.lastIndexOf(']') + 1;\n\nif (start === -1) {\n  // If AI failed to give a list, return a clean error\n  return [{ json: { error: \"AI could not read data. Try again.\" } }];\n}\n\nconst jsonString = rawText.substring(start, end);\nlet rows = [];\ntry {\n  rows = JSON.parse(jsonString);\n} catch (e) {\n  return [{ json: { error: \"Invalid JSON format from AI.\" } }];\n}\n\nif (!rows || rows.length === 0) {\n    return [{ json: { error: \"Empty table.\" } }];\n}\n\n// 3. EXTRACT HEADERS DYNAMICALLY (From Row 1 of the Image)\n// We do NOT use a fixed list anymore. We read whatever the AI saw.\nconst rawHeaders = rows[0]; \nconst uniqueHeaders = [];\nconst headerCounts = {};\n\n// Handle duplicates (e.g., if \"202\" appears twice, name the second one \"202_2\")\n// This is required because Excel files break if two columns have the exact same name.\nrawHeaders.forEach(header => {\n    // Clean up the text\n    const cleanHeader = (header || \"Column\").toString().trim();\n    \n    if (headerCounts[cleanHeader]) {\n        // If we have seen this name before, add a number tag\n        headerCounts[cleanHeader]++;\n        uniqueHeaders.push(`${cleanHeader}_${headerCounts[cleanHeader]}`);\n    } else {\n        // First time seeing this header, keep it original\n        headerCounts[cleanHeader] = 1;\n        uniqueHeaders.push(cleanHeader);\n    }\n});\n\n// 4. MAP THE REST OF THE ROWS\n// We start at index 1 (skipping the header row) and map data to our new headers.\nconst formattedData = rows.slice(1).map(row => {\n    let rowObj = {};\n    uniqueHeaders.forEach((header, index) => {\n        rowObj[header] = row[index] || \"\";\n    });\n    return rowObj;\n});\n\nreturn formattedData.map(item => ({ json: item }));"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        832,
+        0
+      ],
+      "id": "4eee26b5-1f36-4137-90cd-601874f4803f",
+      "name": "Code in JavaScript1"
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        1040,
+        0
+      ],
+      "id": "053f8f9c-e7e5-44bf-8150-2970d3c15cc7",
+      "name": "Convert to File"
+    },
+    {
+      "parameters": {
+        "respondWith": "binary",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        1248,
+        0
+      ],
+      "id": "efb7ea51-40f8-4984-9197-6dc84f3453bd",
+      "name": "Respond to Webhook"
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript": {
+      "main": [
+        [
+          {
+            "node": "Analyze an image",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze an image": {
+      "main": [
+        [
+          {
+            "node": "Switch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch": {
+      "main": [
+        [
+          {
+            "node": "Code in JavaScript1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code in JavaScript1": {
+      "main": [
+        [
+          {
+            "node": "Convert to File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Convert to File": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "8f9c265254e2035eb1af7b471b86b2ddf8ea01dda82499d3addd33c66cdcd93a"
+  }
+}
